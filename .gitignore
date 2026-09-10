@@ -1,6 +1,7 @@
 # Prerequisites
 *.d
-
+bench_glibc
+bench_musl
 # Object files
 *.o
 *.ko
