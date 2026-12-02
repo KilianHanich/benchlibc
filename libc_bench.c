@@ -24,7 +24,6 @@ static inline void *escape(void *p) {
 }
 
 #define BUFSZ (64 * 1024)
-#define STRSZ 4096
 #define BATCH 16
 
 #define E(p) ((char *)escape(p))
@@ -112,32 +111,81 @@ static void size_sweep(void) {
     static const size_t sizes[] = {8,    16,   32,    64,    128,  256,
                                    1024, 4096, 16384, 65536, SW_MAX};
     char *s = malloc(SW_MAX + 64), *d = malloc(SW_MAX + 64), *t = malloc(SW_MAX + 64);
-    if (!s || !d || !t) {
+    char *u = malloc(SW_MAX + 64), *h = malloc(SW_MAX + 64), *e = malloc(SW_MAX + 64);
+    if (!s || !d || !t || !u || !h || !e) {
         perror("malloc");
         exit(1);
     }
-    char name[64], sz[24];
+    const char *needle = "needle77";
+    char name[64], sz[24], *save, *sp;
     budget_ns = 3e7;
 
     for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
         size_t n = sizes[k];
         memset(s, 'x', n);
         s[n] = '\0';
-        memcpy(d, s, n + 1);
+        memcpy(e, s, n + 1);
         memcpy(t, s, n + 1);
         t[n - 1] = 'y';
+        memset(u, 'X', n);
+        u[n] = '\0';
+        memset(h, 'a', n);
+        memcpy(h + n - 8, needle, 8);
+        h[n] = '\0';
         snprintf(sz, sizeof(sz), "%zu", n);
+
         SW("memcpy", sz, memcpy(E(d), E(s), n));
         SW("memmove", sz, memmove(E(s) + 1, E(s), n - 1));
+        SW("mempcpy", sz, mempcpy(E(d), E(s), n));
+        SW("memccpy", sz, memccpy(E(d), E(s), 'Z', n));
         SW("memset", sz, memset(E(d), 'x', n));
-        SW("memcmp", sz, memcmp(E(s), E(d), n));
-        SW("memchr", sz, memchr(E(s), 'Z', n));
-        SW("strlen", sz, strlen(E(s)));
-        SW("strchr", sz, strchr(E(s), 'Z'));
+        SW("bzero", sz, (bzero(E(d), n), 0));
+        SW("explicit_bzero", sz, (explicit_bzero(E(d), n), 0));
+
+        SW("memcmp", sz, memcmp(E(s), E(e), n));
+        SW("bcmp", sz, bcmp(E(s), E(e), n));
         SW("strcmp", sz, strcmp(E(s), E(t)));
+        SW("strncmp", sz, strncmp(E(s), E(t), n));
+        SW("strcasecmp", sz, strcasecmp(E(s), E(u)));
+        SW("strncasecmp", sz, strncasecmp(E(s), E(u), n));
+        SW("strcoll", sz, strcoll(E(s), E(t)));
+        SW("strverscmp", sz, strverscmp(E(s), E(t)));
+
+        SW("memchr", sz, memchr(E(s), 'Z', n));
+        SW("memrchr", sz, memrchr(E(s), 'Z', n));
+        SW("memmem", sz, memmem(E(h), n, needle, 8));
+        SW("strlen", sz, strlen(E(s)));
+        SW("strnlen", sz, strnlen(E(s), n + 1));
+        SW("strchr", sz, strchr(E(s), 'Z'));
+        SW("strrchr", sz, strrchr(E(s), 'Z'));
+        SW("strchrnul", sz, strchrnul(E(s), 'Z'));
+        SW("strstr", sz, strstr(E(h), needle));
+        SW("strcasestr", sz, strcasestr(E(h), needle));
+        SW("strspn", sz, strspn(E(s), "x"));
+        SW("strcspn", sz, strcspn(E(s), "yz"));
+        SW("strpbrk", sz, strpbrk(E(s), "yz"));
+
         SW("strcpy", sz, strcpy(E(d), E(s)));
+        SW("stpcpy", sz, stpcpy(E(d), E(s)));
+        SW("strncpy", sz, strncpy(E(d), E(s), n + 1));
+        SW("stpncpy", sz, stpncpy(E(d), E(s), n + 1));
+        SW("strlcpy", sz, strlcpy(E(d), E(s), n + 1));
+        SW("strcat", sz, (d[0] = 0, strcat(E(d), E(s))));
+        SW("strncat", sz, (d[0] = 0, strncat(E(d), E(s), n + 1)));
+        SW("strlcat", sz, (d[0] = 0, strlcat(E(d), E(s), n + 1)));
+        SW("strxfrm", sz, strxfrm(E(d), E(s), n + 1));
+        SW("strdup", sz, (free(strdup(E(s))), 0));
+        SW("strndup", sz, (free(strndup(E(s), n + 1)), 0));
+
+        SW("strtok", sz, strtok(E(s), ","));
+        SW("strtok_r", sz, strtok_r(E(s), ",", &save));
+        SW("strsep", sz, (sp = E(s), strsep(&sp, ",")));
+
+        SW("malloc", sz, (free(escape(malloc(n))), 0));
+        SW("calloc", sz, (free(escape(calloc(1, n))), 0));
     }
 
+    memset(s, 'x', SW_MAX);
     static const size_t offs[] = {1, 64, 2048};
     for (size_t k = 7; k < 10; k++) {
         size_t n = sizes[k];
@@ -178,92 +226,27 @@ static void size_sweep(void) {
     free(s);
     free(d);
     free(t);
+    free(u);
+    free(h);
+    free(e);
 }
 
 int main(void) {
     rss_test();
 
-    char *src = malloc(BUFSZ);
-    char *dst = malloc(BUFSZ);
-    char *hay = malloc(BUFSZ + 1);
-    char *sa = malloc(STRSZ), *sb = malloc(STRSZ), *su = malloc(STRSZ);
-    char *sd = malloc(STRSZ * 2);
     int *arr = malloc(sizeof(int) * 4096);
     int *tmp = malloc(sizeof(int) * 4096);
-    if (!src || !dst || !hay || !sa || !sb || !su || !sd || !arr || !tmp) {
+    if (!arr || !tmp) {
         perror("malloc");
         return 1;
     }
-
-    for (int i = 0; i < BUFSZ; i++)
-        src[i] = (char)(i * 131 + 7);
-    memset(hay, 'a', BUFSZ);
-    hay[BUFSZ] = '\0';
-    memcpy(hay + BUFSZ - 8, "needle77", 8);
-    const char *needle = "needle77";
-
-    memset(sa, 'x', STRSZ - 1);
-    sa[STRSZ - 1] = '\0';
-    memcpy(sb, sa, STRSZ);
-    sb[STRSZ - 2] = 'y';
-    memset(su, 'X', STRSZ - 1);
-    su[STRSZ - 1] = '\0';
-
     for (int i = 0; i < 4096; i++)
         arr[i] = (i * 2654435761u) & 0xffffff;
 
-    BENCH("mempcpy", mempcpy(E(dst), E(src), BUFSZ));
-    BENCH("memccpy", memccpy(E(dst), E(hay), 'Z', BUFSZ));
-    BENCH("bzero", (bzero(E(dst), BUFSZ), 0));
-    BENCH("explicit_bzero", (explicit_bzero(E(dst), BUFSZ), 0));
-    memcpy(dst, src, BUFSZ);
-    BENCH("bcmp", bcmp(E(src), E(dst), BUFSZ));
-    BENCH("memrchr", memrchr(E(hay), 'Z', BUFSZ));
-    BENCH("memmem", memmem(E(hay), BUFSZ, needle, 8));
-
-    BENCH("strnlen", strnlen(E(hay), BUFSZ + 1));
-    BENCH("strrchr", strrchr(E(hay), 'Z'));
-    BENCH("strchrnul", strchrnul(E(hay), 'Z'));
-    BENCH("strstr", strstr(E(hay), needle));
-    BENCH("strcasestr", strcasestr(E(hay), needle));
-
-    BENCH("strncmp", strncmp(E(sa), E(sb), STRSZ));
-    BENCH("strcasecmp", strcasecmp(E(sa), E(su)));
-    BENCH("strncasecmp", strncasecmp(E(sa), E(su), STRSZ));
-    BENCH("strcoll", strcoll(E(sa), E(sb)));
-    BENCH("strverscmp", strverscmp(E(sa), E(sb)));
-    BENCH("strxfrm", strxfrm(E(sd), E(sa), STRSZ));
-
-    BENCH("stpcpy", stpcpy(E(sd), E(sa)));
-    BENCH("strncpy", strncpy(E(sd), E(sa), STRSZ));
-    BENCH("stpncpy", stpncpy(E(sd), E(sa), STRSZ));
-    BENCH("strlcpy", strlcpy(E(sd), E(sa), STRSZ));
-    BENCH("strcat", (sd[0] = 0, strcat(E(sd), E(sa))));
-    BENCH("strncat", (sd[0] = 0, strncat(E(sd), E(sa), STRSZ)));
-    BENCH("strlcat", (sd[0] = 0, strlcat(E(sd), E(sa), STRSZ)));
-
-    BENCH("strspn", strspn(E(sa), "x"));
-    BENCH("strcspn", strcspn(E(sa), "yz"));
-    BENCH("strpbrk", strpbrk(E(sa), "yz"));
-    BENCH("strtok", strtok(E(sa), ","));
-    char *save;
-    BENCH("strtok_r", strtok_r(E(sa), ",", &save));
-    char *sp;
-    BENCH("strsep", (sp = E(sa), strsep(&sp, ",")));
-
-    BENCH("strdup", (free(strdup(E(sa))), 0));
-    BENCH("strndup", (free(strndup(E(sa), STRSZ)), 0));
-
-    BENCH("malloc_16", (free(escape(malloc(16))), 0));
-    BENCH("malloc_256", (free(escape(malloc(256))), 0));
-    BENCH("malloc_4k", (free(escape(malloc(4096))), 0));
-    BENCH("malloc_64k", (free(escape(malloc(BUFSZ))), 0));
-    BENCH("malloc_1m", (free(escape(malloc(1 << 20))), 0));
-    BENCH("calloc_4k", (free(escape(calloc(1, 4096))), 0));
     BENCH("realloc_grow", realloc_grow());
     BENCH("malloc_1000x", many_small());
 
-    const char *num ="3.14159265358979e-12";
+    const char *num = "3.14159265358979e-12";
     char *end;
     BENCH("strtod", (sink_f64 += strtod(E((char *)num), &end), 0));
 
