@@ -7,6 +7,12 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <ctype.h>
+#include <wchar.h>
+#include <inttypes.h>
+#include <sys/time.h>
+#include <sys/utsname.h>
 
 static double now_ns(void) {
     struct timespec ts;
@@ -107,12 +113,205 @@ static void rss_test(void) {
         BENCH(name, expr);                                             \
     } while (0)
 
+#define MT_MAX 64
+
+typedef void (*op_fn)(void);
+static op_fn mt_op;
+static _Alignas(64) int mt_stop;
+static _Alignas(64) uint64_t mt_counts[MT_MAX];
+static _Alignas(64) pthread_mutex_t mt_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Alignas(64) pthread_spinlock_t mt_spin;
+static _Alignas(64) uint64_t mt_shared[8];
+
+static void *mt_worker(void *arg) {
+    uint64_t n = 0;
+    while (!__atomic_load_n(&mt_stop, __ATOMIC_RELAXED)) {
+        for (int i = 0; i < 64; i++)
+            mt_op();
+        n += 64;
+    }
+    mt_counts[(size_t)arg] = n;
+    return NULL;
+}
+
+static void mt_bench(const char *name, op_fn op, int threads) {
+    if (threads > MT_MAX) {
+        fprintf(stderr, "too many threads\n");
+        exit(1);
+    }
+    pthread_t th[MT_MAX];
+    mt_op = op;
+    mt_stop = 0;
+    double t0 = now_ns();
+    for (int i = 0; i < threads; i++)
+        if (pthread_create(&th[i], NULL, mt_worker, (void *)(size_t)i)) {
+            perror("pthread_create");
+            exit(1);
+        }
+    struct timespec ts = {0, (long)budget_ns};
+    nanosleep(&ts, NULL);
+    __atomic_store_n(&mt_stop, 1, __ATOMIC_RELAXED);
+    uint64_t total = 0;
+    for (int i = 0; i < threads; i++) {
+        pthread_join(th[i], NULL);
+        total += mt_counts[i];
+    }
+    printf("%s_%dt %.2f\n", name, threads, (now_ns() - t0) / total);
+    fflush(stdout);
+}
+
+static void op_mutex(void) {
+    pthread_mutex_lock(&mt_mutex);
+    mt_shared[0]++;
+    pthread_mutex_unlock(&mt_mutex);
+}
+
+static void op_spin(void) {
+    pthread_spin_lock(&mt_spin);
+    mt_shared[0]++;
+    pthread_spin_unlock(&mt_spin);
+}
+
+static void op_atomic(void) {
+    __atomic_fetch_add(&mt_shared[0], 1, __ATOMIC_SEQ_CST);
+}
+
+static void op_malloc(void) {
+    free(escape(malloc(64)));
+}
+
+static void op_malloc_churn(void) {
+    static __thread void *slots[256];
+    static __thread unsigned k;
+    unsigned j = k++ & 255;
+    free(slots[j]);
+    slots[j] = escape(malloc(16 + (size_t)((k * 7) & 31) * 16));
+}
+
+#define CP_N 100000
+static pthread_mutex_t cp_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cp_c = PTHREAD_COND_INITIALIZER;
+static int cp_turn;
+
+static void *cp_worker(void *arg) {
+    int me = (int)(size_t)arg;
+    for (int i = 0; i < CP_N; i++) {
+        pthread_mutex_lock(&cp_m);
+        while (cp_turn != me)
+            pthread_cond_wait(&cp_c, &cp_m);
+        cp_turn = !me;
+        pthread_cond_signal(&cp_c);
+        pthread_mutex_unlock(&cp_m);
+    }
+    return NULL;
+}
+
+static void *noop(void *arg) {
+    return arg;
+}
+
+static void threads_bench(void) {
+    static const int counts[] = {1, 4, 12};
+    pthread_spin_init(&mt_spin, PTHREAD_PROCESS_PRIVATE);
+    for (int k = 0; k < 3; k++) {
+        mt_bench("atomic", op_atomic, counts[k]);
+        mt_bench("mutex", op_mutex, counts[k]);
+        mt_bench("spin", op_spin, counts[k]);
+        mt_bench("malloc_mt", op_malloc, counts[k]);
+        mt_bench("malloc_churn", op_malloc_churn, counts[k]);
+    }
+
+    pthread_t a, b;
+    double t0 = now_ns();
+    pthread_create(&a, NULL, cp_worker, (void *)0);
+    pthread_create(&b, NULL, cp_worker, (void *)1);
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+    printf("cond_pingpong %.2f\n", (now_ns() - t0) / (2.0 * CP_N));
+
+    pthread_t t;
+    BENCH("thread_create", (pthread_create(&t, NULL, noop, NULL), pthread_join(t, NULL), 0));
+
+    char buf[128];
+    char nums[] = "123456 -789 42";
+    int x, y, z;
+    BENCH("snprintf_int", snprintf(E(buf), sizeof(buf), "%d %d %d", i, i * 7, -i));
+    BENCH("snprintf_double", snprintf(E(buf), sizeof(buf), "%.6f %g", i * 0.001, i * 1.5e-7));
+    BENCH("sscanf_int", sscanf(E(nums), "%d %d %d", &x, &y, &z));
+    FILE *devnull = fopen("/dev/null", "w");
+    if (!devnull) {
+        perror("/dev/null");
+        exit(1);
+    }
+    BENCH("fputc", fputc('x', (FILE *)escape(devnull)));
+    fclose(devnull);
+
+    BENCH("exp", (sink_f64 += exp(i * 1e-3), 0));
+    BENCH("log", (sink_f64 += log(1.0 + i), 0));
+    BENCH("pow", (sink_f64 += pow(1.0001 + i * 1e-4, 1.5 + i * 1e-3), 0));
+}
+
+static void common_bench(void) {
+    static char text[1024];
+    for (int k = 0; k < 1024; k++)
+        text[k] = (char)(32 + (k * 37) % 95);
+    unsigned c = 0;
+    BENCH("isalpha", (isalpha)(text[c++ & 1023]));
+    BENCH("isdigit", (isdigit)(text[c++ & 1023]));
+    BENCH("isspace", (isspace)(text[c++ & 1023]));
+    BENCH("tolower", (tolower)(text[c++ & 1023]));
+    BENCH("toupper", (toupper)(text[c++ & 1023]));
+
+    char num[] = "123456789";
+    char *end;
+    BENCH("atoi", atoi(E(num)));
+    BENCH("strtol", strtol(E(num), &end, 10));
+    BENCH("strtoul", strtoul(E(num), &end, 10));
+    BENCH("strtoll", strtoll(E(num), &end, 10));
+    BENCH("strtoimax", strtoimax(E(num), &end, 10));
+
+    unsigned seed = 1;
+    srand(1);
+    srand48(1);
+    BENCH("rand", rand());
+    BENCH("rand_r", rand_r(&seed));
+    BENCH("drand48", (sink_f64 += drand48(), 0));
+
+    static int sorted[4096];
+    for (int k = 0; k < 4096; k++)
+        sorted[k] = k * 3;
+    int key;
+    BENCH("bsearch", (key = sorted[(c += 2654435761u) & 4095],
+                      bsearch(&key, sorted, 4096, sizeof(int), cmp_int)));
+
+    struct utsname un;
+    BENCH("getpid", getpid());
+    BENCH("uname", uname(&un));
+
+    BENCH("hypot", (sink_f64 += hypot(1.0 + i, 3.0), 0));
+    BENCH("cbrt", (sink_f64 += cbrt(2.0 + i), 0));
+    BENCH("tanh", (sink_f64 += tanh(0.1 * i), 0));
+    BENCH("log1p", (sink_f64 += log1p(0.01 * i), 0));
+    BENCH("lround", lround(0.7 * i));
+
+    struct timespec ts;
+    struct timeval tv;
+    BENCH("pthread_self", (uintptr_t)pthread_self());
+    BENCH("clock_gettime_mono", (clock_gettime(CLOCK_MONOTONIC, &ts), ts.tv_nsec));
+    BENCH("clock_gettime_real", (clock_gettime(CLOCK_REALTIME, &ts), ts.tv_nsec));
+    BENCH("gettimeofday", (gettimeofday(&tv, NULL), tv.tv_usec));
+    BENCH("time", time(NULL));
+}
+
 static void size_sweep(void) {
     static const size_t sizes[] = {8,    16,   32,    64,    128,  256,
                                    1024, 4096, 16384, 65536, SW_MAX};
     char *s = malloc(SW_MAX + 64), *d = malloc(SW_MAX + 64), *t = malloc(SW_MAX + 64);
     char *u = malloc(SW_MAX + 64), *h = malloc(SW_MAX + 64), *e = malloc(SW_MAX + 64);
-    if (!s || !d || !t || !u || !h || !e) {
+    size_t wn = SW_MAX / sizeof(wchar_t) + 16;
+    wchar_t *ws = malloc(wn * sizeof(wchar_t)), *wt = malloc(wn * sizeof(wchar_t));
+    wchar_t *we = malloc(wn * sizeof(wchar_t)), *wd = malloc(wn * sizeof(wchar_t));
+    if (!s || !d || !t || !u || !h || !e || !ws || !wt || !we || !wd) {
         perror("malloc");
         exit(1);
     }
@@ -181,6 +380,21 @@ static void size_sweep(void) {
         SW("strtok_r", sz, strtok_r(E(s), ",", &save));
         SW("strsep", sz, (sp = E(s), strsep(&sp, ",")));
 
+        size_t m = n / sizeof(wchar_t);
+        wmemset(ws, L'x', m);
+        ws[m] = 0;
+        wmemcpy(we, ws, m + 1);
+        wmemcpy(wt, ws, m + 1);
+        wt[m - 1] = L'y';
+        SW("wcslen", sz, wcslen((wchar_t *)escape(ws)));
+        SW("wcscmp", sz, wcscmp((wchar_t *)escape(ws), (wchar_t *)escape(wt)));
+        SW("wcscpy", sz, wcscpy((wchar_t *)escape(wd), (wchar_t *)escape(ws)));
+        SW("wcschr", sz, wcschr((wchar_t *)escape(ws), L'Z'));
+        SW("wmemcpy", sz, wmemcpy((wchar_t *)escape(wd), (wchar_t *)escape(ws), m));
+        SW("wmemset", sz, wmemset((wchar_t *)escape(wd), L'x', m));
+        SW("wmemcmp", sz, wmemcmp((wchar_t *)escape(ws), (wchar_t *)escape(we), m));
+        SW("wmemchr", sz, wmemchr((wchar_t *)escape(ws), L'Z', m));
+
         SW("malloc", sz, (free(escape(malloc(n))), 0));
         SW("calloc", sz, (free(escape(calloc(1, n))), 0));
     }
@@ -229,6 +443,10 @@ static void size_sweep(void) {
     free(u);
     free(h);
     free(e);
+    free(ws);
+    free(wt);
+    free(we);
+    free(wd);
 }
 
 int main(void) {
@@ -255,6 +473,8 @@ int main(void) {
     BENCH("qsort_4096", (memcpy(tmp, arr, sizeof(int) * 4096),
                          qsort(tmp, 4096, sizeof(int), cmp_int), tmp[0]));
 
+    common_bench();
+    threads_bench();
     size_sweep();
 
     fprintf(stderr, "(sinks: %llu %f)\n",

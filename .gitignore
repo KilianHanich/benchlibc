@@ -59,3 +59,5 @@ bench_folly
 bench_folly_*
 thr_memcpy
 bench_llvmlibc
+bench_zigstd
+bench_ruststd
