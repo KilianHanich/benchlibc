@@ -55,9 +55,19 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# benchmark outputs
 bench_folly
 bench_folly_*
 thr_memcpy
 bench_llvmlibc
 bench_zigstd
 bench_ruststd
+bench_zigmusl
+bench_musl
+bench_glibc
+results/raw
+results/charts
+results/rss.png
+results/table.md
+results/rand.png
